@@ -1,16 +1,12 @@
+import 'dotenv/config';
+import { Prisma } from '@prisma/client';
 import cors from 'cors';
 import express, { type Request, type Response } from 'express';
+import { prisma } from './db.js';
 
-// TEACHING: Stage 0 stores tasks in a plain JavaScript array in memory.
-// WHY: We start simple so students can see the core problem: process memory is temporary.
-// DEMO: Create a task, restart Express (Ctrl+C -> npm run dev), and watch the task vanish.
-interface Task {
-  id: number;
-  title: string;
-  done: boolean;
-  createdAt: string;
-}
-
+// TEACHING: We use PostgreSQL + Prisma so tasks survive an Express restart.
+// WHY: The old array existed only inside the Node.js process.
+// DEMO: Create a task, restart Express, then request the task again.
 const PORT = Number(process.env.PORT) || 4000;
 const CLIENT_ORIGIN = process.env.CLIENT_ORIGIN || 'http://localhost:5173';
 
@@ -23,64 +19,75 @@ app.use(
 );
 app.use(express.json());
 
-// TEACHING: This array lives only inside this Node.js process.
-const tasks: Task[] = [];
-let nextId = 1;
+function parseId(raw: string | string[] | undefined): number | null {
+  if (typeof raw !== 'string') return null;
+  const id = Number(raw);
+  return Number.isInteger(id) && id > 0 ? id : null;
+}
+
+function isRecordNotFound(err: unknown): boolean {
+  return err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2025';
+}
 
 app.get('/health', (_req: Request, res: Response) => {
-  res.json({ ok: true, stage: 'stage-0-in-memory' });
+  res.json({ ok: true, stage: 'stage-3-prisma-tasks' });
 });
 
-app.get('/tasks', (_req: Request, res: Response) => {
-  res.json(tasks);
+app.get('/tasks', async (_req: Request, res: Response) => {
+  try {
+    const tasks = await prisma.task.findMany({
+      orderBy: { id: 'asc' },
+    });
+    res.json(tasks);
+  } catch {
+    res.status(500).json({ error: 'Database error' });
+  }
 });
 
-app.get('/tasks/:id', (req: Request, res: Response) => {
-  const id = Number(req.params.id);
-  if (!Number.isInteger(id) || id <= 0) {
+app.get('/tasks/:id', async (req: Request, res: Response) => {
+  const id = parseId(req.params.id);
+  if (!id) {
     res.status(400).json({ error: 'Invalid task id' });
     return;
   }
 
-  const task = tasks.find((item) => item.id === id);
-  if (!task) {
-    res.status(404).json({ error: 'Task not found' });
-    return;
+  try {
+    const task = await prisma.task.findUnique({ where: { id } });
+    if (!task) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+    res.json(task);
+  } catch {
+    res.status(500).json({ error: 'Database error' });
   }
-
-  res.json(task);
 });
 
-app.post('/tasks', (req: Request, res: Response) => {
+app.post('/tasks', async (req: Request, res: Response) => {
   const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
   if (!title) {
     res.status(400).json({ error: 'Title is required' });
     return;
   }
 
-  const task: Task = {
-    id: nextId++,
-    title,
-    done: false,
-    createdAt: new Date().toISOString(),
-  };
-
-  tasks.push(task);
-  res.status(201).json(task);
+  try {
+    const task = await prisma.task.create({
+      data: { title },
+    });
+    res.status(201).json(task);
+  } catch {
+    res.status(500).json({ error: 'Database error' });
+  }
 });
 
-app.patch('/tasks/:id', (req: Request, res: Response) => {
-  const id = Number(req.params.id);
-  if (!Number.isInteger(id) || id <= 0) {
+app.patch('/tasks/:id', async (req: Request, res: Response) => {
+  const id = parseId(req.params.id);
+  if (!id) {
     res.status(400).json({ error: 'Invalid task id' });
     return;
   }
 
-  const task = tasks.find((item) => item.id === id);
-  if (!task) {
-    res.status(404).json({ error: 'Task not found' });
-    return;
-  }
+  const data: { title?: string; done?: boolean } = {};
 
   if (typeof req.body?.title === 'string') {
     const trimmed = req.body.title.trim();
@@ -88,31 +95,45 @@ app.patch('/tasks/:id', (req: Request, res: Response) => {
       res.status(400).json({ error: 'Title cannot be empty' });
       return;
     }
-    task.title = trimmed;
+    data.title = trimmed;
   }
 
   if (typeof req.body?.done === 'boolean') {
-    task.done = req.body.done;
+    data.done = req.body.done;
   }
 
-  res.json(task);
+  try {
+    const task = await prisma.task.update({
+      where: { id },
+      data,
+    });
+    res.json(task);
+  } catch (err) {
+    if (isRecordNotFound(err)) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+    res.status(500).json({ error: 'Database error' });
+  }
 });
 
-app.delete('/tasks/:id', (req: Request, res: Response) => {
-  const id = Number(req.params.id);
-  if (!Number.isInteger(id) || id <= 0) {
+app.delete('/tasks/:id', async (req: Request, res: Response) => {
+  const id = parseId(req.params.id);
+  if (!id) {
     res.status(400).json({ error: 'Invalid task id' });
     return;
   }
 
-  const index = tasks.findIndex((item) => item.id === id);
-  if (index === -1) {
-    res.status(404).json({ error: 'Task not found' });
-    return;
+  try {
+    await prisma.task.delete({ where: { id } });
+    res.status(204).send();
+  } catch (err) {
+    if (isRecordNotFound(err)) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+    res.status(500).json({ error: 'Database error' });
   }
-
-  tasks.splice(index, 1);
-  res.status(204).send();
 });
 
 app.listen(PORT, () => {
