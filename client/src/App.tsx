@@ -1,183 +1,451 @@
 import { FormEvent, useEffect, useState } from 'react';
+import { API_URL, apiRequest, type HttpLog } from './api';
+
+interface User {
+  id: number;
+  email: string;
+  name: string;
+  createdAt: string;
+}
 
 interface Task {
   id: number;
   title: string;
   done: boolean;
   createdAt: string;
+  userId: number;
 }
 
-interface HttpLog {
-  id: number;
-  method: string;
-  path: string;
-  status: number | 'NETWORK_ERROR';
-  requestBody?: unknown;
-  responseBody?: unknown;
-  timestamp: string;
+interface DecodedJwt {
+  header: Record<string, unknown>;
+  payload: Record<string, unknown>;
+  signature: string;
 }
 
-const API_URL = 'http://localhost:4000';
+function decodeJwtParts(token: string): DecodedJwt | null {
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const decodeBase64Url = (segment: string) => {
+      const normalized = segment.replace(/-/g, '+').replace(/_/g, '/');
+      const padded = normalized.padEnd(normalized.length + ((4 - (normalized.length % 4)) % 4), '=');
+      return JSON.parse(atob(padded)) as Record<string, unknown>;
+    };
+    return {
+      header: decodeBase64Url(parts[0]),
+      payload: decodeBase64Url(parts[1]),
+      signature: parts[2],
+    };
+  } catch {
+    return null;
+  }
+}
 
 export default function App() {
-  const [tasks, setTasks] = useState<Task[]>([]);
-  const [title, setTitle] = useState('');
   const [backendOnline, setBackendOnline] = useState<boolean | null>(null);
+  const [authMode, setAuthMode] = useState<'login' | 'register'>('register');
+  const [email, setEmail] = useState('');
+  const [name, setName] = useState('');
+  const [password, setPassword] = useState('');
+
+  // TEACHING: JWT lives in React memory only. Refreshing the page clears it.
+  const [token, setToken] = useState<string | null>(null);
+  const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [authBanner, setAuthBanner] = useState<string | null>(null);
+
+  const [tasks, setTasks] = useState<Task[]>([]);
+  const [taskTitle, setTaskTitle] = useState('');
+  const [probeTaskId, setProbeTaskId] = useState('');
   const [logs, setLogs] = useState<HttpLog[]>([]);
-  const [nextLogId, setNextLogId] = useState(1);
 
-  async function request<T>(method: string, path: string, body?: unknown): Promise<T | null> {
-    const logId = nextLogId;
-    setNextLogId((n) => n + 1);
+  function pushLog(log: HttpLog) {
+    setLogs((prev) => [log, ...prev.slice(0, 19)]);
+  }
 
-    try {
-      const res = await fetch(`${API_URL}${path}`, {
-        method,
-        headers: body ? { 'Content-Type': 'application/json' } : undefined,
-        body: body ? JSON.stringify(body) : undefined,
-      });
-
-      setBackendOnline(true);
-
-      const text = await res.text();
-      const parsed = text ? JSON.parse(text) : null;
-
-      setLogs((prev) => [
-        {
-          id: logId,
-          method,
-          path,
-          status: res.status,
-          requestBody: body,
-          responseBody: parsed,
-          timestamp: new Date().toLocaleTimeString(),
-        },
-        ...prev.slice(0, 14),
-      ]);
-
-      if (!res.ok) {
-        return null;
-      }
-
-      return parsed as T;
-    } catch {
-      setBackendOnline(false);
-      setLogs((prev) => [
-        {
-          id: logId,
-          method,
-          path,
-          status: 'NETWORK_ERROR',
-          requestBody: body,
-          responseBody: { error: 'Backend unavailable at http://localhost:4000' },
-          timestamp: new Date().toLocaleTimeString(),
-        },
-        ...prev.slice(0, 14),
-      ]);
-      return null;
+  function clearSession(reason?: string) {
+    setToken(null);
+    setCurrentUser(null);
+    setTasks([]);
+    if (reason) {
+      setAuthBanner(reason);
     }
   }
 
-  async function loadTasks() {
-    const data = await request<Task[]>('GET', '/tasks');
-    if (data) {
-      setTasks(data);
+  async function checkHealth() {
+    const res = await apiRequest<{ ok: boolean }>('GET', '/health');
+    pushLog(res.log);
+    setBackendOnline(res.status !== 'NETWORK_ERROR' && res.ok);
+  }
+
+  async function loadProfileAndTasks(activeToken: string) {
+    const me = await apiRequest<User>('GET', '/users/me', { token: activeToken });
+    pushLog(me.log);
+
+    if (me.status === 'NETWORK_ERROR') {
+      setBackendOnline(false);
+      return;
+    }
+    setBackendOnline(true);
+
+    if (me.status === 401) {
+      clearSession('Token rejected or expired (401). Signed-in state cleared.');
+      return;
+    }
+
+    if (me.ok && me.data) {
+      setCurrentUser(me.data);
+      setAuthBanner(null);
+      const list = await apiRequest<Task[]>('GET', '/tasks', { token: activeToken });
+      pushLog(list.log);
+      if (list.ok && list.data) {
+        setTasks(list.data);
+      }
     }
   }
 
   useEffect(() => {
-    void loadTasks();
+    void checkHealth();
   }, []);
+
+  async function handleAuthSubmit(e: FormEvent) {
+    e.preventDefault();
+    setAuthBanner(null);
+
+    if (authMode === 'register') {
+      const reg = await apiRequest<User>('POST', '/auth/register', {
+        body: { email, name, password },
+      });
+      pushLog(reg.log);
+      if (reg.status === 'NETWORK_ERROR') {
+        setBackendOnline(false);
+        return;
+      }
+      setBackendOnline(true);
+      if (!reg.ok) {
+        setAuthBanner(reg.errorMessage || 'Registration failed');
+        return;
+      }
+      setAuthBanner(`Registered ${reg.data?.email}. Logging in...`);
+    }
+
+    const login = await apiRequest<{ token: string }>('POST', '/auth/login', {
+      body: { email, password },
+    });
+    pushLog(login.log);
+    if (login.status === 'NETWORK_ERROR') {
+      setBackendOnline(false);
+      return;
+    }
+    setBackendOnline(true);
+
+    if (!login.ok || !login.data?.token) {
+      setAuthBanner(login.errorMessage || 'Login failed');
+      return;
+    }
+
+    setToken(login.data.token);
+    await loadProfileAndTasks(login.data.token);
+  }
 
   async function handleCreateTask(e: FormEvent) {
     e.preventDefault();
-    if (!title.trim()) return;
-    const created = await request<Task>('POST', '/tasks', { title: title.trim() });
-    if (created) {
-      setTasks((prev) => [...prev, created]);
-      setTitle('');
+    if (!token || !taskTitle.trim()) return;
+
+    // TEACHING: Notice we ONLY send { title }, never userId. The server reads userId from the JWT.
+    const res = await apiRequest<Task>('POST', '/tasks', {
+      token,
+      body: { title: taskTitle.trim() },
+    });
+    pushLog(res.log);
+
+    if (res.status === 401) {
+      clearSession('Session expired (401). Please log in again.');
+      return;
+    }
+    if (res.ok && res.data) {
+      setTasks((prev) => [...prev, res.data!]);
+      setTaskTitle('');
     }
   }
 
-  async function handleToggle(task: Task) {
-    const updated = await request<Task>('PATCH', `/tasks/${task.id}`, { done: !task.done });
-    if (updated) {
-      setTasks((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+  async function handleToggleTask(task: Task) {
+    if (!token) return;
+    const res = await apiRequest<Task>('PATCH', `/tasks/${task.id}`, {
+      token,
+      body: { done: !task.done },
+    });
+    pushLog(res.log);
+
+    if (res.status === 401) {
+      clearSession('Session expired (401). Please log in again.');
+      return;
+    }
+    if (res.ok && res.data) {
+      setTasks((prev) => prev.map((t) => (t.id === res.data!.id ? res.data! : t)));
     }
   }
 
-  async function handleDelete(id: number) {
-    await request('DELETE', `/tasks/${id}`);
-    setTasks((prev) => prev.filter((t) => t.id !== id));
+  async function handleDeleteTask(id: number) {
+    if (!token) return;
+    const res = await apiRequest<void>('DELETE', `/tasks/${id}`, { token });
+    pushLog(res.log);
+
+    if (res.status === 401) {
+      clearSession('Session expired (401). Please log in again.');
+      return;
+    }
+    if (res.ok) {
+      setTasks((prev) => prev.filter((t) => t.id !== id));
+    }
+  }
+
+  async function handleProbeTaskById(e: FormEvent) {
+    e.preventDefault();
+    if (!probeTaskId.trim()) return;
+    const res = await apiRequest<Task>('GET', `/tasks/${probeTaskId.trim()}`, { token });
+    pushLog(res.log);
+    if (res.status === 401 && token) {
+      clearSession('Session expired (401). Please log in again.');
+    }
+  }
+
+  async function handleTestWithoutToken() {
+    const res = await apiRequest<User>('GET', '/users/me');
+    pushLog(res.log);
+  }
+
+  async function handleTestBadToken() {
+    const res = await apiRequest<User>('GET', '/users/me', { token: 'invalid.jwt.token' });
+    pushLog(res.log);
+  }
+
+  const decoded = token ? decodeJwtParts(token) : null;
+  const latestLog = logs[0] ?? null;
+
+  function stepState(step: 'client' | 'header' | 'middleware' | 'database') {
+    if (!latestLog) return '';
+    if (latestLog.status === 'NETWORK_ERROR') {
+      return step === 'client' ? 'error' : '';
+    }
+    if (latestLog.status === 401) {
+      if (step === 'client' || step === 'header') return 'active';
+      if (step === 'middleware') return 'error';
+      return '';
+    }
+    if (latestLog.status === 404 || latestLog.status === 400 || latestLog.status === 409) {
+      if (step === 'database') return 'error';
+      return 'success';
+    }
+    if (typeof latestLog.status === 'number' && latestLog.status >= 200 && latestLog.status < 300) {
+      return 'success';
+    }
+    return '';
   }
 
   return (
     <div className="app-shell">
       <header className="topbar">
         <div>
-          <h1>Session 2 — Stage 0: In-Memory Tasks Starter</h1>
-          <p>Create tasks, then restart Express to watch in-memory state disappear.</p>
+          <h1>Session 2 — Databases, Prisma & JWT Auth Workshop</h1>
+          <p>Register two accounts, inspect JWTs, and verify per-user task isolation in PostgreSQL.</p>
         </div>
         <div className="status-row">
           <span className={`badge ${backendOnline ? 'ok' : 'err'}`}>
             {backendOnline === null ? 'Checking API...' : backendOnline ? 'API Online (:4000)' : 'Backend Unavailable'}
           </span>
-          <button className="secondary" onClick={() => void loadTasks()}>
-            Refresh Tasks
+          <span className={`badge ${currentUser ? 'ok' : 'warn'}`}>
+            {currentUser ? `User #${currentUser.id}: ${currentUser.email}` : 'Unauthenticated'}
+          </span>
+          <button className="secondary" onClick={() => void checkHealth()}>
+            Check /health
           </button>
         </div>
       </header>
 
       {backendOnline === false && (
         <div className="banner-error">
-          <span>Backend unavailable at http://localhost:4000. Start the Express server in terminal 1.</span>
-          <button className="secondary" onClick={() => void loadTasks()}>
+          <span>
+            Backend unavailable at {API_URL}. Start PostgreSQL and run the Express server in Terminal 1.
+          </span>
+          <button className="secondary" onClick={() => void checkHealth()}>
             Retry
           </button>
         </div>
       )}
 
       <div className="grid">
+        {/* Panel 1: Auth & JWT Decoder */}
         <section className="panel">
-          <h2>Tasks (In-Memory Array)</h2>
-          <p className="panel-sub">Stored in a JavaScript array inside the Node.js process.</p>
+          <h2>1. Auth &amp; JWT Decoder</h2>
+          <p className="panel-sub">Passwords are hashed with bcrypt. Login returns a signed JWT.</p>
+
+          <div className="tabs">
+            <button
+              type="button"
+              className={authMode === 'register' ? 'active' : 'secondary'}
+              onClick={() => setAuthMode('register')}
+            >
+              Register
+            </button>
+            <button
+              type="button"
+              className={authMode === 'login' ? 'active' : 'secondary'}
+              onClick={() => setAuthMode('login')}
+            >
+              Login
+            </button>
+          </div>
+
+          <form onSubmit={handleAuthSubmit} className="form-stack">
+            {authMode === 'register' && (
+              <input
+                type="text"
+                placeholder="Name (e.g. Alice)"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                required
+              />
+            )}
+            <input
+              type="email"
+              placeholder="Email (e.g. alice@example.com)"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              required
+            />
+            <input
+              type="password"
+              placeholder="Password (min 6 chars)"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              required
+            />
+            <button type="submit">{authMode === 'register' ? 'Register & Login' : 'Login'}</button>
+          </form>
+
+          {authBanner && <p className="muted" style={{ marginTop: 10 }}>{authBanner}</p>}
+
+          {currentUser && (
+            <div className="log-entry" style={{ marginTop: 12 }}>
+              <div className="log-head">
+                <span>GET /users/me</span>
+                <button className="secondary" onClick={() => clearSession('Logged out.')}>
+                  Logout
+                </button>
+              </div>
+              <pre>{JSON.stringify(currentUser, null, 2)}</pre>
+            </div>
+          )}
+
+          {decoded && (
+            <div className="log-entry" style={{ marginTop: 12 }}>
+              <div className="log-head">
+                <span>Decoded JWT (Signed, Not Encrypted)</span>
+              </div>
+              <pre>Header: {JSON.stringify(decoded.header, null, 2)}</pre>
+              <pre>Payload: {JSON.stringify(decoded.payload, null, 2)}</pre>
+            </div>
+          )}
+
+          <div className="row" style={{ marginTop: 12, flexWrap: 'wrap' }}>
+            <button type="button" className="secondary" onClick={() => void handleTestWithoutToken()}>
+              Call /users/me (No Token → 401)
+            </button>
+            <button type="button" className="secondary" onClick={() => void handleTestBadToken()}>
+              Call /users/me (Bad Token → 401)
+            </button>
+          </div>
+        </section>
+
+        {/* Panel 2: Tasks & Cross-User 404 Probe */}
+        <section className="panel">
+          <h2>2. Owner-Scoped Tasks</h2>
+          <p className="panel-sub">
+            Frontend sends only <code>{`{ title }`}</code>; backend sets <code>userId</code> from JWT.
+          </p>
 
           <form onSubmit={handleCreateTask} className="row">
             <input
               type="text"
-              placeholder="New task title..."
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
+              placeholder={token ? 'New task title...' : 'Log in first to create tasks'}
+              value={taskTitle}
+              onChange={(e) => setTaskTitle(e.target.value)}
+              disabled={!token}
             />
-            <button type="submit">Add Task</button>
+            <button type="submit" disabled={!token}>
+              Add Task
+            </button>
           </form>
 
           <ul className="task-list">
-            {tasks.length === 0 && <li className="muted">No tasks yet. Add one above.</li>}
+            {!token && <li className="muted">Unauthenticated: log in to view your tasks.</li>}
+            {token && tasks.length === 0 && <li className="muted">No tasks for this user yet.</li>}
             {tasks.map((task) => (
               <li key={task.id} className="task-item">
                 <label className={`task-title ${task.done ? 'done' : ''}`}>
                   <input
                     type="checkbox"
                     checked={task.done}
-                    onChange={() => void handleToggle(task)}
+                    onChange={() => void handleToggleTask(task)}
                     style={{ width: 'auto' }}
                   />
                   <span>
                     #{task.id} {task.title}
                   </span>
                 </label>
-                <button className="danger" onClick={() => void handleDelete(task.id)}>
-                  Delete
-                </button>
+                <div className="row">
+                  <span className="task-meta">owner:{task.userId}</span>
+                  <button className="danger" onClick={() => void handleDeleteTask(task.id)}>
+                    Delete
+                  </button>
+                </div>
               </li>
             ))}
           </ul>
+
+          <div style={{ marginTop: 18, paddingTop: 14, borderTop: '1px solid var(--border)' }}>
+            <p className="panel-sub" style={{ marginBottom: 8 }}>
+              Cross-User Isolation Probe: request any Task ID (e.g. User A&apos;s ID while logged in as User B → 404).
+            </p>
+            <form onSubmit={handleProbeTaskById} className="row">
+              <input
+                type="number"
+                min={1}
+                placeholder="Task ID to probe (e.g. 1)"
+                value={probeTaskId}
+                onChange={(e) => setProbeTaskId(e.target.value)}
+              />
+              <button type="submit" className="secondary">
+                GET /tasks/:id
+              </button>
+            </form>
+          </div>
         </section>
 
+        {/* Panel 3: Auth Flow Visualizer & Request Inspector */}
         <section className="panel">
-          <h2>Live Request / Response Inspector</h2>
-          <p className="panel-sub">Every fetch call to Express appears here.</p>
+          <h2>3. Auth Flow &amp; Request Inspector</h2>
+          <p className="panel-sub">Watch how each request flows through middleware to PostgreSQL.</p>
+
+          <div className="flow-steps">
+            <div className={`flow-step ${stepState('client')}`}>
+              <span>1. Browser (In-Memory Token)</span>
+              <span>{token ? 'JWT present' : 'No JWT'}</span>
+            </div>
+            <div className={`flow-step ${stepState('header')}`}>
+              <span>2. Authorization Header</span>
+              <span>{latestLog?.sentAuthHeader ? 'Bearer <token>' : 'Omitted'}</span>
+            </div>
+            <div className={`flow-step ${stepState('middleware')}`}>
+              <span>3. Express requireAuth Middleware</span>
+              <span>{latestLog?.status === 401 ? '401 Rejected' : 'Verifies JWT_SECRET'}</span>
+            </div>
+            <div className={`flow-step ${stepState('database')}`}>
+              <span>4. Prisma + PostgreSQL</span>
+              <span>{latestLog ? `Status ${latestLog.status}` : 'Idle'}</span>
+            </div>
+          </div>
+
           <div className="log-list">
             {logs.length === 0 && <p className="muted">No requests yet.</p>}
             {logs.map((log) => (
@@ -187,7 +455,7 @@ export default function App() {
                     {log.method} {log.path}
                   </span>
                   <span>
-                    {log.status} • {log.timestamp}
+                    {log.status} • {log.sentAuthHeader ? 'Bearer ✓' : 'No Auth'} • {log.timestamp}
                   </span>
                 </div>
                 {log.requestBody !== undefined && (

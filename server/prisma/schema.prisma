@@ -7,11 +7,22 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
-// TEACHING: Prisma schema describes the intended database structure.
-// WHY: Each model maps to a PostgreSQL table; migrations turn schema changes into SQL.
+// TEACHING: Stage 4 introduces User and a one-to-many relation to Task.
+// WHY: Each task must belong to one owner so users cannot read or edit each other's tasks.
+model User {
+  id           Int      @id @default(autoincrement())
+  email        String   @unique
+  name         String
+  passwordHash String
+  tasks        Task[]
+  createdAt    DateTime @default(now())
+}
+
 model Task {
   id        Int      @id @default(autoincrement())
   title     String
   done      Boolean  @default(false)
   createdAt DateTime @default(now())
+  userId    Int
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
